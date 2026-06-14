@@ -1,0 +1,396 @@
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { Flame, TrendingUp, Drumstick, Wheat, LogOut } from 'lucide-react';
+import { useNavigate } from 'react-router-dom';
+import { supabase } from '@/integrations/supabase/client';
+import CircularProgress from '@/components/CircularProgress';
+import MealCard from '@/components/MealCard';
+import WaterTracker from '@/components/WaterTracker';
+import AddFoodModal from '@/components/AddFoodModal';
+import VitaminTracker from '@/components/VitaminTracker';
+import StreakCounter from '@/components/StreakCounter';
+
+
+interface FoodItem {
+  id?: string;
+  name: string;
+  calories: number;
+}
+
+interface Meals {
+  breakfast: FoodItem[];
+  lunch: FoodItem[];
+  dinner: FoodItem[];
+  snack: FoodItem[];
+}
+
+const todayStr = () => new Date().toISOString().split('T')[0];
+
+const Index = ({ signOut }: { signOut: () => Promise<void> }) => {
+  const navigate = useNavigate();
+  const [meals, setMeals] = useState<Meals>({
+    breakfast: [],
+    lunch: [],
+    dinner: [],
+    snack: [],
+  });
+
+  const [streak, setStreak] = useState(0);
+  const [waterGlasses, setWaterGlasses] = useState(0);
+  const [modalOpen, setModalOpen] = useState(false);
+  const [activeMeal, setActiveMeal] = useState<keyof Meals>('breakfast');
+  const [vitamins, setVitamins] = useState<Array<{ name: string; taken: boolean }>>([]);
+  const [vitaminsLoaded, setVitaminsLoaded] = useState(false);
+
+  // Load today's meals from DB
+  const loadMeals = useCallback(async () => {
+    const { data, error } = await supabase
+      .from('meal_logs')
+      .select('id, meal_type, food_name, calories')
+      .eq('logged_date', todayStr());
+
+    if (error) {
+      console.error('Failed to load meals:', error);
+      return;
+    }
+
+    const grouped: Meals = { breakfast: [], lunch: [], dinner: [], snack: [] };
+    (data || []).forEach((row: any) => {
+      const key = row.meal_type as keyof Meals;
+      if (grouped[key]) {
+        grouped[key].push({ id: row.id, name: row.food_name, calories: row.calories });
+      }
+    });
+    setMeals(grouped);
+  }, []);
+
+  // Calculate streak
+  const formatLocalDate = (d: Date) => {
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  };
+
+  const loadStreak = useCallback(async () => {
+    const { data, error } = await supabase
+      .from('meal_logs')
+      .select('logged_date')
+      .order('logged_date', { ascending: false });
+
+    if (error || !data) return;
+
+    const uniqueDates = [...new Set(data.map((r: any) => r.logged_date))].sort().reverse();
+    if (uniqueDates.length === 0) { setStreak(0); return; }
+
+    let count = 0;
+    const now = new Date();
+    const checkDate = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+
+    // If today isn't logged, allow starting from yesterday
+    if (uniqueDates[0] !== formatLocalDate(checkDate)) {
+      checkDate.setDate(checkDate.getDate() - 1);
+      if (uniqueDates[0] !== formatLocalDate(checkDate)) {
+        setStreak(0);
+        return;
+      }
+    }
+
+    for (const dateStr of uniqueDates) {
+      if (dateStr === formatLocalDate(checkDate)) {
+        count++;
+        checkDate.setDate(checkDate.getDate() - 1);
+      } else {
+        break;
+      }
+    }
+    setStreak(count);
+  }, []);
+
+  // Load water from DB
+  const loadWater = useCallback(async () => {
+    const { data } = await supabase
+      .from('water_logs')
+      .select('glasses')
+      .eq('logged_date', todayStr())
+      .maybeSingle();
+    if (data) setWaterGlasses(data.glasses);
+  }, []);
+
+  // Load vitamins from DB
+  const loadVitamins = useCallback(async () => {
+    const { data } = await supabase
+      .from('vitamin_logs')
+      .select('vitamin_name, taken')
+      .eq('logged_date', todayStr());
+    if (data && data.length > 0) {
+      setVitamins(data.map((r: any) => ({ name: r.vitamin_name, taken: r.taken })));
+    } else if (!vitaminsLoaded) {
+      // Default vitamins for first-time users
+      setVitamins([
+        { name: 'Vitamin D', taken: false },
+        { name: 'Vitamin C', taken: false },
+        { name: 'Omega-3', taken: false },
+        { name: 'Multivitamin', taken: false },
+        { name: 'Iron', taken: false },
+        { name: 'Magnesium', taken: false },
+      ]);
+    }
+    setVitaminsLoaded(true);
+  }, [vitaminsLoaded]);
+
+  useEffect(() => {
+    loadMeals();
+    loadStreak();
+    loadWater();
+    loadVitamins();
+  }, [loadMeals, loadStreak, loadWater, loadVitamins]);
+
+  const calorieGoal = 2000;
+  const totalCalories = Object.values(meals).flat().reduce((s, i) => s + i.calories, 0);
+
+  const [macros, setMacros] = useState({ protein: 0, carbs: 0, fat: 0 });
+  const [macrosLoading, setMacrosLoading] = useState(false);
+  const debounceRef = useRef<ReturnType<typeof setTimeout>>();
+
+  useEffect(() => {
+    const allFoods = Object.values(meals).flat();
+    if (allFoods.length === 0) {
+      setMacros({ protein: 0, carbs: 0, fat: 0 });
+      return;
+    }
+
+    if (debounceRef.current) clearTimeout(debounceRef.current);
+    debounceRef.current = setTimeout(async () => {
+      setMacrosLoading(true);
+      try {
+        const { data, error } = await supabase.functions.invoke('estimate-macros', {
+          body: { foods: allFoods },
+        });
+        if (error) throw error;
+        if (data && !data.error) {
+          setMacros({ protein: data.protein, carbs: data.carbs, fat: data.fat });
+        }
+      } catch (e) {
+        console.error('Failed to estimate macros:', e);
+      } finally {
+        setMacrosLoading(false);
+      }
+    }, 800);
+
+    return () => { if (debounceRef.current) clearTimeout(debounceRef.current); };
+  }, [meals]);
+
+  const handleAddFood = (mealType: keyof Meals) => {
+    setActiveMeal(mealType);
+    setModalOpen(true);
+  };
+
+  const handleFoodAdded = async (name: string, calories: number) => {
+    const { data: userData } = await supabase.auth.getUser();
+    if (!userData.user) return;
+
+    const { data, error } = await supabase
+      .from('meal_logs')
+      .insert({
+        user_id: userData.user.id,
+        meal_type: activeMeal,
+        food_name: name,
+        calories,
+        logged_date: todayStr(),
+      })
+      .select('id')
+      .single();
+
+    if (error) {
+      console.error('Failed to save meal:', error);
+      return;
+    }
+
+    setMeals(prev => ({
+      ...prev,
+      [activeMeal]: [...prev[activeMeal], { id: data.id, name, calories }],
+    }));
+    loadStreak();
+  };
+
+  const handleFoodRemoved = async (mealType: keyof Meals, index: number) => {
+    const item = meals[mealType][index];
+    if (item.id) {
+      const { error } = await supabase.from('meal_logs').delete().eq('id', item.id);
+      if (error) {
+        console.error('Failed to delete meal:', error);
+        return;
+      }
+    }
+    setMeals(prev => ({
+      ...prev,
+      [mealType]: prev[mealType].filter((_, i) => i !== index),
+    }));
+    loadStreak();
+  };
+
+  const today = new Date();
+  const dayName = today.toLocaleDateString('en-US', { weekday: 'long' });
+  const dateStr = today.toLocaleDateString('en-US', { month: 'long', day: 'numeric' });
+
+  const mealLabels: Record<keyof Meals, string> = {
+    breakfast: 'Breakfast',
+    lunch: 'Lunch',
+    dinner: 'Dinner',
+    snack: 'Snacks',
+  };
+
+  return (
+    <div className="min-h-screen bg-background">
+      <div className="max-w-lg mx-auto px-5 py-8 pb-24">
+        {/* Header */}
+        <div className="flex items-center justify-between mb-8">
+          <div>
+            <p className="text-sm text-muted-foreground">{dayName}</p>
+            <h1 className="text-3xl font-heading text-foreground">{dateStr}</h1>
+          </div>
+          <button onClick={signOut} className="h-10 px-4 rounded-xl bg-muted/50 flex items-center gap-2 hover:bg-destructive/10 transition-colors">
+            <LogOut className="w-4 h-4 text-muted-foreground" />
+            <span className="text-sm text-muted-foreground">Log out</span>
+          </button>
+        </div>
+
+        {/* Streak */}
+        <div className="mb-6">
+          <StreakCounter streak={streak} />
+        </div>
+
+        {/* Calorie Ring */}
+        <div className="bg-card rounded-3xl p-6 border border-border mb-6">
+          <div className="flex items-center justify-center mb-4">
+            <div className="relative flex items-center justify-center">
+              <CircularProgress
+                value={totalCalories}
+                max={calorieGoal}
+                size={160}
+                strokeWidth={12}
+                label=""
+                unit=""
+                color="hsl(var(--primary))"
+              />
+              <div className="absolute flex flex-col items-center">
+                <Flame className="w-5 h-5 text-accent mb-1" />
+                <span className="text-3xl font-bold text-foreground">{totalCalories}</span>
+                <span className="text-xs text-muted-foreground">of {calorieGoal} cal</span>
+              </div>
+            </div>
+          </div>
+
+          {/* Macros */}
+          <div className="grid grid-cols-3 gap-4">
+            <MacroStat icon={<Drumstick className="w-4 h-4" />} label="Protein" value={macrosLoading ? '...' : `${macros.protein}g`} color="text-primary" />
+            <MacroStat icon={<Wheat className="w-4 h-4" />} label="Carbs" value={macrosLoading ? '...' : `${macros.carbs}g`} color="text-accent" />
+            <MacroStat icon={<TrendingUp className="w-4 h-4" />} label="Fat" value={macrosLoading ? '...' : `${macros.fat}g`} color="text-muted-foreground" />
+          </div>
+        </div>
+
+        {/* Meals */}
+        <div className="space-y-3 mb-6">
+          {(Object.keys(meals) as Array<keyof Meals>).map((key) => (
+            <MealCard
+              key={key}
+              title={mealLabels[key]}
+              icon={key}
+              items={meals[key]}
+              onAdd={() => handleAddFood(key)}
+              onRemove={(index) => handleFoodRemoved(key, index)}
+            />
+          ))}
+        </div>
+
+        {/* Water */}
+        <WaterTracker
+          glasses={waterGlasses}
+          goal={8}
+          onAdd={async () => {
+            const next = Math.min(waterGlasses + 1, 12);
+            setWaterGlasses(next);
+            const { data: userData } = await supabase.auth.getUser();
+            if (!userData.user) return;
+            await supabase.from('water_logs').upsert(
+              { user_id: userData.user.id, logged_date: todayStr(), glasses: next },
+              { onConflict: 'user_id,logged_date' }
+            );
+          }}
+          onRemove={async () => {
+            const next = Math.max(waterGlasses - 1, 0);
+            setWaterGlasses(next);
+            const { data: userData } = await supabase.auth.getUser();
+            if (!userData.user) return;
+            await supabase.from('water_logs').upsert(
+              { user_id: userData.user.id, logged_date: todayStr(), glasses: next },
+              { onConflict: 'user_id,logged_date' }
+            );
+          }}
+        />
+
+        {/* Vitamins */}
+        <div className="mt-3">
+          <VitaminTracker
+            vitamins={vitamins}
+            onToggle={async (i) => {
+              const updated = vitamins.map((v, idx) => idx === i ? { ...v, taken: !v.taken } : v);
+              setVitamins(updated);
+              const { data: userData } = await supabase.auth.getUser();
+              if (!userData.user) return;
+              const v = updated[i];
+              await supabase.from('vitamin_logs').upsert(
+                { user_id: userData.user.id, logged_date: todayStr(), vitamin_name: v.name, taken: v.taken },
+                { onConflict: 'user_id,vitamin_name,logged_date' }
+              );
+            }}
+            onAdd={async (name) => {
+              setVitamins(prev => [...prev, { name, taken: false }]);
+              const { data: userData } = await supabase.auth.getUser();
+              if (!userData.user) return;
+              await supabase.from('vitamin_logs').upsert(
+                { user_id: userData.user.id, logged_date: todayStr(), vitamin_name: name, taken: false },
+                { onConflict: 'user_id,vitamin_name,logged_date' }
+              );
+            }}
+            onRemove={async (i) => {
+              const removed = vitamins[i];
+              setVitamins(prev => prev.filter((_, idx) => idx !== i));
+              const { data: userData } = await supabase.auth.getUser();
+              if (!userData.user) return;
+              await supabase.from('vitamin_logs')
+                .delete()
+                .eq('user_id', userData.user.id)
+                .eq('vitamin_name', removed.name)
+                .eq('logged_date', todayStr());
+            }}
+          />
+        </div>
+
+
+        {/* Brand */}
+        <div className="mt-8 text-center">
+          <h2 className="text-lg font-heading text-primary tracking-wide">ovomoni</h2>
+          <p className="text-xs text-muted-foreground">track what matters</p>
+        </div>
+      </div>
+
+      <AddFoodModal
+        isOpen={modalOpen}
+        mealType={mealLabels[activeMeal]}
+        onClose={() => setModalOpen(false)}
+        onAdd={handleFoodAdded}
+      />
+    </div>
+  );
+};
+
+const MacroStat = ({ icon, label, value, color }: { icon: React.ReactNode; label: string; value: string; color: string }) => (
+  <div className="flex flex-col items-center gap-1">
+    <div className={color}>{icon}</div>
+    <span className="text-lg font-bold text-foreground">{value}</span>
+    <span className="text-xs text-muted-foreground">{label}</span>
+  </div>
+);
+
+export default Index;
